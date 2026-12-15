@@ -8,6 +8,7 @@ build_review_content.py — 財報實審數字層：pretrip JSON → 兩份中�
 --quarter 4＝年報（預設）、2＝半年報：改讀 <co>_<西元年>Q2_pretrip.json，
 取數期間為 1/1–6/30（累計）與 6/30 餘額，比較基礎為去年同期；
 產出文字標籤以「<民國年>年半年度」呈現，檔名加 Q2 後綴避免與年報產出互蓋。
+週轉率（應收、存貨）半年報口徑：平均餘額＝(6/30＋年初 12/31)/2，半年累計數×2 年化。
 
 輸出（--outdir，預設 out/；半年報為 <co>_<民國年>Q2_…）：
   <co>_<民國年>_inquiry.json         → gen_inquiry_xlsx.py 產「財務報告說明」查詢函 Excel
@@ -127,9 +128,24 @@ METRICS_STOCK = {
 }
 
 
+# 期中報告週轉率的期初餘額科目（取上年度 12/31，存為「<科目>_期初」）
+OPENING_ITEMS = ["應收票據", "應收帳款", "應收帳款-關係人", "存貨"]
+
+
+def opening_stock(st: dict, keys, y: int):
+    """期中報告之年初餘額：取 AsOf<y-1>1231（期中資產負債表的上年度末欄）。"""
+    for k in keys if isinstance(keys, list) else [keys]:
+        v = st.get(k, {}).get(f"AsOf{y - 1}1231")
+        if v is not None:
+            return v
+    return None
+
+
 def year_values(st: dict, y: int) -> dict:
     out = {k: flow(st, keys, y) for k, keys in METRICS_FLOW.items()}
     out.update({k: stock(st, keys, y) for k, keys in METRICS_STOCK.items()})
+    if QUARTER != 4:
+        out.update({f"{k}_期初": opening_stock(st, METRICS_STOCK[k], y) for k in OPENING_ITEMS})
     return out
 
 
@@ -177,11 +193,16 @@ def receivables(vals: dict):
     return sum(p or 0 for p in parts)
 
 
-def turnover(numer, end, beg):
-    """週轉率＝分子÷平均餘額；期初或期末缺任一即回 None（不得只用單期充當平均）。"""
+def turnover(numer, end, beg, annualize=1):
+    """週轉率＝分子×年化倍數÷平均餘額；期初或期末缺任一即回 None（不得只用單期充當平均）。
+
+    年報：平均＝(本年底＋上年底)/2，不年化。
+    半年報：平均＝(本期末 6/30＋年初 12/31)/2，半年累計數×2 年化
+    （與公開資訊觀測站財務分析及公司自行計算口徑一致）。
+    """
     if numer is None or end is None or beg is None or (end + beg) == 0:
         return None
-    return round(numer / ((end + beg) / 2), 2)
+    return round(numer * annualize / ((end + beg) / 2), 2)
 
 
 ASSET_ITEMS = ["現金及約當現金", "應收票據", "應收帳款", "應收帳款-關係人", "其他應收款",
@@ -221,6 +242,13 @@ def company_ratios(series: dict, y: int) -> dict:
 
     ca, cl = cur.get("流動資產"), cur.get("流動負債")
     quick = (ca - (cur.get("存貨") or 0) - (cur.get("預付款項") or 0)) if ca is not None else None
+    # 週轉率期初：年報＝上年底；半年報＝本年初（上年 12/31），並年化（×12/月數）
+    if QUARTER == 4:
+        recv_beg, inv_beg, ann = receivables(prev), prev.get("存貨"), 1
+    else:
+        recv_beg = receivables({k: cur.get(f"{k}_期初")
+                                for k in ("應收票據", "應收帳款", "應收帳款-關係人")})
+        inv_beg, ann = cur.get("存貨_期初"), 12 // (QUARTER * 3)
     r = {
         "營收成長率": pct(rev, rev_p),
         "銷貨毛利率": ratio(cur.get("營業毛利"), rev),
@@ -228,8 +256,8 @@ def company_ratios(series: dict, y: int) -> dict:
         "稅前損益成長率": pct(cur.get("稅前損益"), prev.get("稅前損益")),
         "流動比率": ratio(ca, cl),
         "負債比率": ratio(cur.get("負債總額"), cur.get("資產總額")),
-        "應收款項週轉率": turnover(rev, receivables(cur), receivables(prev)),
-        "存貨週轉率": turnover(cur.get("營業成本"), cur.get("存貨"), prev.get("存貨")),
+        "應收款項週轉率": turnover(rev, receivables(cur), recv_beg, ann),
+        "存貨週轉率": turnover(cur.get("營業成本"), cur.get("存貨"), inv_beg, ann),
         "現金流量比率": ratio(cur.get("營業活動現金流量"), cl),
         "股東權益報酬率": (round(cur["本期淨利"] / ((cur["淨值"] + prev["淨值"]) / 2) * 100, 2)
                        if all(x is not None for x in
